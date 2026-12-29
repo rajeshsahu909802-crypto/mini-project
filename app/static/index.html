@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Local AI Notes</title>
+<style>
+  :root { color-scheme: light dark; --bg:#f4f6f8; --card:#fff; --text:#17202a; --muted:#5d6b78;
+          --line:#d5dce2; --accent:#0f6e63; --on-accent:#fff; --danger:#b3261e; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#11161b; --card:#1a2128; --text:#e7ecf0; --muted:#9aa8b4; --line:#313c46;
+            --accent:#4cc2b0; --on-accent:#08211d; --danger:#ff8a80; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; font:16px/1.5 system-ui, sans-serif; background:var(--bg); color:var(--text); }
+  header, main { max-width:1040px; margin:0 auto; padding:16px; }
+  header h1 { margin:0; font-size:1.5rem; }
+  header p { margin:4px 0 0; color:var(--muted); }
+  a { color:var(--accent); }
+  main { display:grid; grid-template-columns:repeat(2, minmax(0,1fr)); gap:16px; align-items:start; }
+  section { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px; }
+  h2 { margin:0 0 12px; font-size:1.15rem; }
+  label { display:block; font-weight:600; margin-bottom:4px; }
+  input, textarea { width:100%; font:inherit; color:inherit; background:var(--bg);
+                    border:1px solid var(--line); border-radius:6px; padding:10px; margin-bottom:12px; }
+  textarea { resize:vertical; min-height:84px; }
+  button { font:inherit; min-height:44px; padding:8px 18px; border-radius:6px; cursor:pointer;
+           border:1px solid var(--accent); background:var(--accent); color:var(--on-accent); }
+  button.plain { background:transparent; color:var(--accent); }
+  button.danger { background:transparent; color:var(--danger); border-color:var(--danger); }
+  button:disabled { opacity:.6; cursor:wait; }
+  .row { display:flex; flex-wrap:wrap; gap:8px; }
+  .status { min-height:1.5em; margin:8px 0; color:var(--muted); overflow-wrap:anywhere; }
+  .status.error { color:var(--danger); }
+  ul { list-style:none; margin:0; padding:0; }
+  li { border-top:1px solid var(--line); padding:12px 0; overflow-wrap:anywhere; }
+  li h3 { margin:0 0 4px; font-size:1rem; }
+  li p { margin:0 0 8px; white-space:pre-wrap; }
+  li small { color:var(--muted); }
+  [hidden] { display:none !important; }
+  @media (max-width:720px) {
+    main { grid-template-columns:minmax(0,1fr); padding:12px; }
+    .row button { flex:1; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>Local AI Notes</h1>
+  <p>FastAPI, SQLite and a local Llama model. <a href="/docs">Open API docs</a></p>
+</header>
+<main>
+  <section aria-labelledby="notes-title">
+    <h2 id="notes-title">Notes</h2>
+    <form id="note-form">
+      <label for="title">Title</label>
+      <input id="title" maxlength="200" required>
+      <label for="content">Content</label>
+      <textarea id="content" maxlength="10000" required></textarea>
+      <div class="row">
+        <button type="submit" id="save">Add note</button>
+        <button type="button" id="cancel" class="plain" hidden>Cancel</button>
+      </div>
+    </form>
+    <div id="note-status" class="status" role="status"></div>
+    <ul id="notes"></ul>
+  </section>
+
+  <section aria-labelledby="ai-title">
+    <h2 id="ai-title">Ask the AI</h2>
+    <form id="ask-form">
+      <label for="question">Question</label>
+      <textarea id="question" maxlength="4000" required></textarea>
+      <button type="submit" id="ask">Ask</button>
+    </form>
+    <div id="ai-status" class="status" role="status"></div>
+    <ul id="history"></ul>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let editingId = null;
+
+async function api(path, method = "GET", body) {
+  let res;
+  try {
+    res = await fetch(path, {
+      method,
+      headers: body ? { "Content-Type": "application/json" } : {},
+      body: body ? JSON.stringify(body) : undefined,
+    });
+  } catch {
+    throw new Error("Cannot reach the server. Is the app running?");
+  }
+  const data = await res.json().catch(() => null);
+  if (!res.ok) {
+    const detail = data && data.detail;
+    throw new Error(Array.isArray(detail) ? detail.map((d) => d.loc.at(-1) + ": " + d.msg).join(", ")
+                                          : detail || "Request failed (" + res.status + ")");
+  }
+  return data;
+}
+
+function show(id, message, isError = false) {
+  $(id).textContent = message;
+  $(id).classList.toggle("error", isError);
+}
+
+// textContent (never innerHTML) so saved text cannot run as code in the page.
+function el(tag, text, className) {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = text;
+  if (className) node.className = className;
+  return node;
+}
+
+function resetForm() {
+  editingId = null;
+  $("note-form").reset();
+  $("save").textContent = "Add note";
+  $("cancel").hidden = true;
+}
+
+async function loadNotes() {
+  const notes = await api("/notes");
+  $("notes").replaceChildren(...notes.reverse().map((note) => {
+    const li = el("li");
+    const row = el("div", undefined, "row");
+    const edit = el("button", "Edit", "plain");
+    const del = el("button", "Delete", "danger");
+    edit.type = del.type = "button";
+    edit.onclick = () => {
+      editingId = note.id;
+      $("title").value = note.title;
+      $("content").value = note.content;
+      $("save").textContent = "Save changes";
+      $("cancel").hidden = false;
+      $("title").focus();
+    };
+    del.onclick = async () => {
+      if (!confirm("Delete this note?")) return;
+      try {
+        await api("/notes/" + note.id, "DELETE");
+        if (editingId === note.id) resetForm();
+        await loadNotes();
+        show("note-status", "Note deleted.");
+      } catch (e) { show("note-status", e.message, true); }
+    };
+    row.append(edit, del);
+    li.append(el("h3", note.title), el("p", note.content), row);
+    return li;
+  }));
+  if (!notes.length) $("notes").append(el("li", "No notes yet. Add your first one above."));
+}
+
+async function loadHistory() {
+  const rows = await api("/ai/history");
+  $("history").replaceChildren(...rows.reverse().map((row) => {
+    const li = el("li");
+    li.append(el("h3", row.question), el("p", row.answer),
+              el("small", new Date(row.created_at).toLocaleString()));
+    return li;
+  }));
+  if (!rows.length) $("history").append(el("li", "No questions yet."));
+}
+
+$("note-form").onsubmit = async (event) => {
+  event.preventDefault();
+  $("save").disabled = true;
+  const body = { title: $("title").value, content: $("content").value };
+  const wasEditing = editingId !== null;
+  try {
+    await api(wasEditing ? "/notes/" + editingId : "/notes", wasEditing ? "PUT" : "POST", body);
+    resetForm();
+    await loadNotes();
+    show("note-status", wasEditing ? "Note updated." : "Note added.");
+  } catch (e) { show("note-status", e.message, true); }
+  $("save").disabled = false;
+};
+
+$("cancel").onclick = resetForm;
+
+$("ask-form").onsubmit = async (event) => {
+  event.preventDefault();
+  $("ask").disabled = true;
+  show("ai-status", "Thinking… the first answer can be slow.");
+  try {
+    await api("/ai/ask", "POST", { question: $("question").value });
+    $("question").value = "";
+    await loadHistory();
+    show("ai-status", "Answer saved.");
+  } catch (e) { show("ai-status", e.message, true); }
+  $("ask").disabled = false;
+};
+
+loadNotes().catch((e) => show("note-status", e.message, true));
+loadHistory().catch((e) => show("ai-status", e.message, true));
+</script>
+</body>
+</html>
